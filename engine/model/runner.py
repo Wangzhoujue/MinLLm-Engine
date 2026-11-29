@@ -27,12 +27,18 @@ class ModelRunner():
         raise RuntimeError("分词器尚未加载。")
 
     
-    def forward(self,input_ids,attention_mask,past_key_values=None):
+    def forward(self,input_ids,attention_mask,past_key_values=None,position_ids=None):
         if self.model is not None:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 0)
+            if position_ids is None:
+                position_ids = attention_mask.long().cumsum(-1) - 1
+                position_ids.masked_fill_(attention_mask == 0, 0)
             with torch.inference_mode():
                 outputs = self.model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
+                    position_ids=position_ids,
                     use_cache=True,
                     past_key_values=past_key_values
                 )

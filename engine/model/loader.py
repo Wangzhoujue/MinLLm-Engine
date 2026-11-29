@@ -24,5 +24,4 @@ class ModelLoader():
         tokenizer=AutoTokenizer.from_pretrained(
             self.model_path
         )
-        tokenizer.padding_side = "left"
         return tokenizer

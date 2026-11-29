@@ -28,38 +28,45 @@ class Scheduler:
             return ceil((request.prompt_token_ids.shape[-1]+request.max_tokens)/self.kv_cache.block_size)
 
     def schedule(self):
-        if len(self.waiting_queue)==0:
-            return
-        need=self.calculate_num_blocks(self.waiting_queue[0])
-        if need > self.block_manager.num_block:
+        n=len(self.waiting_queue)
+        for _ in range(n):
+            if not self.waiting_queue:
+                return
+            if self.waiting_queue[0].status == "ABORTED":
+                self.waiting_queue.popleft()
+                continue
+            
+            need=self.calculate_num_blocks(self.waiting_queue[0])
+            if need > self.block_manager.num_block:
+                request=self.waiting_queue.popleft()
+                request.error()
+                request.error_reason = "所需 KV Cache Block 数量超过总容量。"
+                continue
+
+
+            if need> len(self.block_manager.free_block):
+                self.waiting_queue.append(self.waiting_queue.popleft())
+                continue
+            
             request=self.waiting_queue.popleft()
-            request.abort()
-            request.finish_reason="error"
-            request.error = "所需 KV Cache Block 数量超过总容量。"
-            return
-
-        if need> len(self.block_manager.free_block):
-            return
-        
-        request=self.waiting_queue.popleft()
-
-        if request.status == "ABORTED":
-            return
-        
-        try:
-            block_ids=self.block_manager.allocate(need)
-            for block_id in block_ids:
-                self.block_table.add_block(request.request_id,block_id)
-            request.start()
-        except MemoryError:
-            self.waiting_queue.appendleft(request)
-            return  
-        self.running_queue.append(request)
+            
+            try:
+                block_ids=self.block_manager.allocate(need)
+                for block_id in block_ids:
+                    self.block_table.add_block(request.request_id,block_id)
+                request.start()
+            except MemoryError:
+                self.waiting_queue.appendleft(request)
+                return  
+            self.running_queue.append(request)
 
     def get_next_request(self):
         request=self.running_queue.popleft()
         self.running_queue.append(request)
         return request
+
+    def get_next_requests(self):
+        return list(self.running_queue)
 
     def _release_running_request(self, request):
         block_ids=self.block_table.get_blocks(request.request_id)

@@ -43,7 +43,7 @@ class Sampler:
         sorted_probs, sorted_indices = torch.sort(probs, dim=-1, descending=True)
         cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
         remove_mask = cumulative_probs > top_p
-        remove_mask[:, 0] = False
+        remove_mask[..., 0] = False
         mask=torch.zeros_like(remove_mask)
         mask.scatter_(-1,sorted_indices,remove_mask)
         new_logits=logits.masked_fill(mask, float("-inf"))
