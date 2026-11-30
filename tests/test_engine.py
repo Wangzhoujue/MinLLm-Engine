@@ -2,7 +2,7 @@
 import torch
 
 from engine.engine import Engine
-from engine.scheduler import Scheduler
+from engine.scheduler.scheduler import Scheduler
 from engine.model.runner import ModelRunner,ModelLoader
 from engine.cache.kv_cache import KVCache
 from engine.cache.block_manager import BlockManager

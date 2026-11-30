@@ -2,8 +2,9 @@
 import torch
 from dataclasses import dataclass, field
 from .model import ModelRunner
-from .scheduler import Scheduler
+from .scheduler.scheduler import Scheduler
 from .request import Request
+from .scheduler.batching import Batching
 from .sampling import Sampler
 from .detokenizer import Detokenizer
 
@@ -11,6 +12,7 @@ from .detokenizer import Detokenizer
 class Engine:
     model_runner:ModelRunner
     scheduler:Scheduler
+    batching:Batching
     sampler: Sampler = field(default_factory=Sampler)
     request_counter:int=0
     kv_cache :dict=field(default_factory=dict)
@@ -141,22 +143,16 @@ class Engine:
         ).unsqueeze(-1)
 
     def step(self,temperature=None):
-        self.scheduler.schedule()
-        if not self.scheduler.running_queue:
-            return
-        requests=self.scheduler.get_next_requests()
-        active_requests = []
+        batch = self.batching.batch_schedule()
+        requests=[]
 
-        for request in requests:
-            if request.status == "ABORTED":
+        for request in batch:
+            if request.status=="ABORTED":
                 self.scheduler.release_request(request)
                 self.kv_cache.pop(request.request_id, None)
                 continue
-
-            active_requests.append(request)
-
-        requests = active_requests
-
+            requests.append(request)
+                    
         prefill_requests = [
             request for request in requests
             if request.is_prefill and request.status == "RUNNING"

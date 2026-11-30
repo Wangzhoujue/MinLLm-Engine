@@ -2,8 +2,8 @@
 from math import ceil
 from collections import deque
 from dataclasses import dataclass, field
-from .request import Request
-from .cache import BlockManager, BlockTable, KVCache
+from ..request import Request
+from ..cache import BlockManager, BlockTable, KVCache
 
 
 @dataclass
@@ -27,38 +27,52 @@ class Scheduler:
     def calculate_num_blocks(self, request):
             return ceil((request.prompt_token_ids.shape[-1]+request.max_tokens)/self.kv_cache.block_size)
 
-    def schedule(self):
-        n=len(self.waiting_queue)
-        for _ in range(n):
+    def admit_request(self, request):
+        if request.status == "ABORTED":
+            return False
+
+        need=self.calculate_num_blocks(request)
+        if need > self.block_manager.num_block:
+            request.error()
+            request.error_reason = "所需 KV Cache Block 数量超过总容量。"
+            return False
+
+        if need> len(self.block_manager.free_block):
+            return False
+                   
+        try:
+            block_ids=self.block_manager.allocate(need)
+            for block_id in block_ids:
+                self.block_table.add_block(request.request_id,block_id)
+            request.start()
+        except MemoryError:
+            return  False
+        self.running_queue.append(request)
+        return True
+
+    def schedule(self,n):
+        admitted_count=0
+        max_times=len(self.waiting_queue)+100
+        times=0
+        while admitted_count<n and times<max_times:
             if not self.waiting_queue:
                 return
             if self.waiting_queue[0].status == "ABORTED":
                 self.waiting_queue.popleft()
+                times+=1
                 continue
-            
-            need=self.calculate_num_blocks(self.waiting_queue[0])
-            if need > self.block_manager.num_block:
-                request=self.waiting_queue.popleft()
-                request.error()
-                request.error_reason = "所需 KV Cache Block 数量超过总容量。"
-                continue
-
-
-            if need> len(self.block_manager.free_block):
-                self.waiting_queue.append(self.waiting_queue.popleft())
-                continue
-            
             request=self.waiting_queue.popleft()
+            admitted=self.admit_request(request)
+            if not admitted and request.status!="ERROR":
+                self.waiting_queue.append(request)
+                times+=1
+                continue
+            elif admitted==True:
+                admitted_count+=1
+            times+=1
+        
             
-            try:
-                block_ids=self.block_manager.allocate(need)
-                for block_id in block_ids:
-                    self.block_table.add_block(request.request_id,block_id)
-                request.start()
-            except MemoryError:
-                self.waiting_queue.appendleft(request)
-                return  
-            self.running_queue.append(request)
+           
 
     def get_next_request(self):
         request=self.running_queue.popleft()

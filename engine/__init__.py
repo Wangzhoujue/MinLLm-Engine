@@ -1,3 +1,3 @@
 from .request import Request
-from .scheduler import Scheduler
+from .scheduler.scheduler import Scheduler
 from .engine import Engine

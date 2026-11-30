@@ -10,7 +10,8 @@ from contextlib import asynccontextmanager
 from engine.engine import Engine
 from engine.detokenizer import Detokenizer
 from engine.sampling import Sampler
-from engine.scheduler import Scheduler
+from engine.scheduler.scheduler import Scheduler
+from engine.scheduler.continuous_batching import ContinuousBatching
 from engine.model.runner import ModelRunner,ModelLoader
 from engine.cache.kv_cache import KVCache
 from engine.cache.block_manager import BlockManager
@@ -56,6 +57,12 @@ def create_app(model_path,device,dtype):
             block_manager=block_manager
         )
 
+        #初始化 ContinuousBatching
+        continuousBatching=ContinuousBatching(
+            scheduler=scheduler,
+            batch_size=16
+        )
+
         # 初始化 Sampler
         sampler=Sampler()
 
@@ -63,6 +70,7 @@ def create_app(model_path,device,dtype):
         engine = Engine(
             model_runner=model_runner,
             scheduler=scheduler,
+            batching=continuousBatching,
             sampler=sampler
         )
 
