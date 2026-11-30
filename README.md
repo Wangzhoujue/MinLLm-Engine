@@ -4,7 +4,7 @@
 
 目标是吃透 vLLM 的两项核心设计——**PagedAttention（分页 KV 缓存）** 与 **Continuous Batching（连续批处理）**，最终做出一个能同时服务多个请求、并对外暴露 OpenAI 兼容接口的小推理引擎。
 
-当前进度：**单请求端到端生成、流式输出（SSE）、OpenAI 兼容 HTTP 服务都已跑通**；**静态批处理（static batching）的骨架已经落地**——调度器可以一次放行多个请求，`Engine.step` 把运行中的请求按 prefill / decode 分成两组，各自做一次批量前向。尚未完成的是：decode 侧的批内 KV 拼接（`merge_batch_kv_cache` 还没有实现，见「已知事项」）、真正的连续批处理，以及让自研 `KVCache` 参与 attention。
+当前进度：**单请求端到端生成、流式输出（SSE）、OpenAI 兼容 HTTP 服务都已跑通**；**批策略已经抽象成可插拔的 `Batching` 接口，静态批处理与连续批处理各有一份实现**——连续批处理的核心逻辑（批次内请求保持、完成的请求即时被新请求顶替、按 `batch_size` 补位）已经落地。尚未完成的是：decode 侧的批内 KV 拼接（`merge_batch_kv_cache` 仍缺实现，见「已知事项」），以及让自研 `KVCache` 参与 attention。
 
 ## 架构
 
@@ -15,7 +15,9 @@
       server/api.py  ──▶ Detokenizer（增量解码，流式输出）
               │
               ▼
-           Engine
+           Engine ──▶ Batching（抽象接口）
+              │            ├─ StaticBatching
+              │            └─ ContinuousBatching
               │  add_request / step / generate / generate_stream
               │  prepare_batch_inputs / get_last_token_logits
               │  prepare_decode_attention_mask / prepare_decode_position_ids
@@ -30,7 +32,12 @@
       Sampler(greedy / random / top-k / top-p)
 ```
 
-数据流：`Engine.add_request` 先 tokenize 得到 `prompt_token_ids` 与 `attention_mask`，封装成 `Request` 交给 `Scheduler` 排队。`Engine.step` 先调 `Scheduler.schedule()`——这一步会遍历当前等待队列，把所有「块够用」的请求一次性放行到运行队列（块不够就原地轮转，所需块数超过总容量则直接标成 `ERROR`）。随后取出运行队列里的全部请求，按 `is_prefill` 拆成两组：
+数据流：`Engine.add_request` 先 tokenize 得到 `prompt_token_ids` 与 `attention_mask`，封装成 `Request` 交给 `Scheduler` 排队。`Engine.step` 不再自己调 `Scheduler.schedule()`，而是先向注入的 `Batching` 实现要一批请求（`self.batching.batch_schedule()`）：
+
+- **连续批处理（`ContinuousBatching`）**：先筛掉上一批里已不在运行队列的请求，保住仍在跑的；算出空位 `batch_size - len(current_batch)` 交给 `scheduler.schedule(free_size)` 补新请求；再把运行队列里尚未入批的请求填进剩余空位。这样一个请求跑完后，同一 step 里空出的位置马上能被新请求接手，不必等整批结束。
+- **静态批处理（`StaticBatching`）**：只要当前批里还有 RUNNING 的请求就原样返回，整批跑完才重新组批——用来做对照。
+
+拿到这一批后，`step` 按 `is_prefill` 拆成两组：
 
 - **prefill 组**：`prepare_batch_inputs` 按批内最长 prompt 补齐后堆成 `[batch, seq]`，一次前向拿到整批 logits，用 `attention_mask.sum(-1) - 1` 取出每个请求最后一个有效位置的 logits；再从 `outputs.past_key_values` 里按 `valid_len` 裁掉 padding 部分，逐请求存进 `Engine.kv_cache`。
 - **decode 组**：`get_input_ids` 取每个请求的最后一个 token 拼成 `[batch, 1]`，`prepare_decode_attention_mask` / `prepare_decode_position_ids` 现算 mask 与位置，再把各请求自己的 `past_key_values` 拼成一个 batch 送入前向。
@@ -50,8 +57,12 @@ engine/
 │   ├── kv_cache.py       # 分页 KV 存储 + 有效位图
 │   ├── block_table.py    # 逻辑块表：request_id → 物理块 id 列表
 │   └── block_manager.py  # 物理块分配器：free / used 集合
+├── scheduler/
+│   ├── scheduler.py      # 队列、块计算、admit_request / schedule(n) / 释放
+│   ├── batching.py       # Batching 抽象基类：batch_schedule()
+│   ├── static_batching.py    # 整批跑完才重组批（对照实现）
+│   └── continuous_batching.py# 完成即补位，按 batch_size 滚动（主路径）
 ├── request.py            # 请求状态机（含 ERROR 态）+ finish_reason / error_reason
-├── scheduler.py          # 批量放行、块计算与分配、结束 / 取消释放
 ├── sampling/
 │   └── sampler.py        # greedy / random / top-k / top-p 采样
 ├── detokenizer.py        # 增量解码：把逐 token 的输出拼成不重复的文本增量
@@ -61,7 +72,7 @@ engine/
 │   └── schemas.py        # OpenAI 兼容的请求 / 响应 / chunk 模型
 └── engine.py             # 引擎主循环 + 批输入准备 + prefill / decode 批前向
 tests/
-├── test_engine.py        # 端到端推理冒烟脚本（可用）
+├── test_engine.py        # 端到端推理冒烟脚本（构造签名已与 Engine 脱节，见「已知事项」）
 └── test_model_runner.py  # 早期 prefill / decode 脚本（接口已过期）
 benchmarks/               # 吞吐 / 延迟 / 显存（待实现）
 examples/                 # 用法示例（待实现）
@@ -73,27 +84,27 @@ examples/                 # 用法示例（待实现）
 
 - [x] `ModelLoader`：HF 权重与 tokenizer 加载，统一 fp16 + CUDA
 - [x] `ModelRunner`：prefill / decode，`past_key_values` 透传，`inference_mode` 下前向
-- [x] `Request`：`WAITING → RUNNING → FINISHED / ABORTED / ERROR` 状态机，`finish_reason` / `error_reason` 都内聚到 Request 自己身上
+- [x] `Request`：`WAITING → RUNNING → FINISHED / ABORTED / ERROR` 状态机，`finish_reason` / `error_reason` 内聚到 Request
 - [x] `KVCache`：分页读写 + 有效位图，越界与读未写入位置均抛错
 - [x] `BlockManager`：物理块 allocate / free，块不足抛 `MemoryError`
 - [x] `BlockTable`：请求到物理块的映射，拒绝重复添加同一物理块
-- [x] `Scheduler`：waiting / running 双队列；`schedule()` 一次遍历等待队列批量放行；`abort_request` 支持主动取消
+- [x] `Scheduler`：waiting / running 双队列；`admit_request` 单请求准入（判 ABORTED、判容量、分配块、`start()`）；`schedule(n)` 最多放行 n 个；`abort_request` 支持主动取消
+- [x] `Batching` 抽象基类 + `StaticBatching` / `ContinuousBatching` 两份实现，在 `Engine` 里可插拔
 - [x] `Sampler`：greedy / random / top-k / top-p 四种策略，已由 `Engine.step` 调用
-- [x] `Engine`：`add_request` / `step` / `generate`，单请求端到端生成可跑通
-- [x] `Detokenizer`：按 token 增量解码，遇到不完整字节对（解码结果以替换字符 U+FFFD 结尾）先压住，等 `flush()` 补齐
-- [x] `Engine.generate_stream`：以生成器形式逐步产出文本增量与 token 计数
+- [x] `Engine`：`add_request` / `step` / `generate` / `generate_stream`，单请求端到端生成可跑通
+- [x] `Detokenizer`：按 token 增量解码，遇到不完整字节对（以替换字符 U+FFFD 结尾）先压住、等 `flush()` 补齐
 - [x] `server`：FastAPI + `/v1/chat/completions`，支持非流式与 SSE 流式、`stream_options.include_usage`
 - [x] 批输入准备：`prepare_batch_inputs`（按 `padding_side` 补齐并堆批）、`get_last_token_logits`、`prepare_decode_attention_mask`、`prepare_decode_position_ids`
 
 部分完成：
 
-- [~] 静态批处理：调度器已能批量放行，`step()` 已按 prefill / decode 分组做批量前向；但 decode 组依赖的 `merge_batch_kv_cache` 还没实现，见「已知事项」
-- [~] `Scheduler` 的块数预估：仍按 `ceil((prompt_len + max_tokens) / block_size)` 预留最坏情况，批处理下会明显低估可并发的请求数
+- [~] 连续批处理：调度侧（批次保持、完成即补位、`batch_size` 上限）已实现；但 decode 组依赖的 `merge_batch_kv_cache` 还没写，链路到此为止
+- [~] `Scheduler` 的块数预估：仍按 `ceil((prompt_len + max_tokens) / block_size)` 预留最坏情况，滚动批处理下会明显压低并发度
 
 待实现：
 
 - [ ] `Engine.merge_batch_kv_cache`：把各请求的 `past_key_values` 拼成批内统一张量（当前只有调用、没有定义）
-- [ ] 真正的连续批处理：目前一个 step 只能做「一次 prefill 批 + 一次 decode 批」，还没有 per-step 的 token budget、抢占与 in-flight 插队
+- [ ] per-step 的 token budget 与抢占：现在只按请求数（`batch_size`）限流，没有按 token 预算控制，也没有抢占式调度
 - [ ] 把自研 `KVCache` 接入前向计算：KV 仍走 HF 的 `past_key_values`，分页缓存只做分配与释放
 - [ ] 采样参数打通到请求边界
 - [ ] 单元测试补齐（`test_kv_cache.py`、`test_scheduler.py`、`test_concurrency.py` 目前为空）
@@ -109,21 +120,13 @@ examples/                 # 用法示例（待实现）
 uv sync
 ```
 
-**方式一：端到端脚本**
-
-```bash
-uv run python tests/test_engine.py
-```
-
-这是当前最直接的冒烟测试：**需要 GPU 和一份 HF 格式的小模型权重**。脚本里写死了 `model_path`（默认 `D:\Develop\Models\Qwen3-0.6B`）以及 KV 形状参数（`num_layers=28`、`num_kv_heads=8`、`head_dim=64`，对应 Qwen3-0.6B），换模型时要一起改。运行后会打印生成结果，以及 waiting / running 队列长度、free / used 块数、KV 缓存条目数，可直接用来检查资源是否泄漏。
-
-**方式二：起 HTTP 服务**
+**方式一：起 HTTP 服务**（当前推荐的跑法）
 
 ```bash
 uv run python -m engine.server --model "D:/Develop/Models/Qwen3-0.6B" --device cuda --dtype float16 --port 8000
 ```
 
-`--dtype` 可选 `float16` / `float32` / `bfloat16`，`--host` 默认 `0.0.0.0`。服务启动时在 lifespan 里一次性构建好 ModelRunner、KVCache、BlockManager、BlockTable、Scheduler、Sampler 和 Engine，之后每个请求复用同一个 Engine。
+`--dtype` 可选 `float16` / `float32` / `bfloat16`，`--host` 默认 `0.0.0.0`。服务启动时在 lifespan 里一次性构建好 ModelRunner、KVCache、BlockManager、BlockTable、Scheduler、`ContinuousBatching(batch_size=16)`、Sampler 和 Engine，之后每个请求复用同一个 Engine。
 
 非流式：
 
@@ -143,7 +146,15 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 服务端会先用 `tokenizer.apply_chat_template(..., add_generation_prompt=True)` 把 messages 渲染成 prompt，请求体里的 `messages` 因此支持 system / user / assistant / tool 等 role。
 
-> 注意：受「已知事项」第一条影响，当前 commit 上请求走完 prefill 后的第一个 decode step 会因缺少 `merge_batch_kv_cache` 而报 `AttributeError`。冒烟脚本能否跑通，取决于你本地是否已经补上了这个方法。
+**方式二：端到端脚本**（需先按「已知事项」修好构造参数）
+
+```bash
+uv run python tests/test_engine.py
+```
+
+需要 GPU 和一份 HF 格式的小模型权重。脚本里写死了 `model_path`（默认 `D:\Develop\Models\Qwen3-0.6B`）以及 KV 形状参数（`num_layers=28`、`num_kv_heads=8`、`head_dim=64`，对应 Qwen3-0.6B），换模型时要一起改。
+
+> 注意：受「已知事项」前两条影响，当前 commit 上 `tests/test_engine.py` 会因 `Engine` 缺 `batching` 参数直接抛 `TypeError`；即使补上，请求走到第一个 decode step 也会因缺少 `merge_batch_kv_cache` 报 `AttributeError`。相比之下 HTTP 服务路径的构造是正确的。
 
 ## 设计说明
 
@@ -157,52 +168,55 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 请求到物理块 id 列表的映射。同一请求内重复添加同一物理块会被拒绝——这是分页复用的不变量：一个请求的块序列里不能自我重叠。
 
 **Request 状态机**
-`WAITING → RUNNING → FINISHED / ABORTED / ERROR`。只有 RUNNING 状态允许追加 token：对 WAITING 追加说明调度流有问题，对 FINISHED / ABORTED / ERROR 追加会污染已结束的序列，都直接抛错。这一版把「是否结束」收进了 `Request.is_finished(token, eos_token)`：命中 EOS 时置 `finish_reason="stop"`，达到 `max_tokens` 置 `"length"`，退出原因与状态判断在同一处产生，避免引擎侧两套分支打架。块容量不足时调度器调 `request.error()` 把请求标成 ERROR 并写 `error_reason`，这是「不可恢复失败」，与用户主动取消的 ABORTED 区分开。
+`WAITING → RUNNING → FINISHED / ABORTED / ERROR`。只有 RUNNING 状态允许追加 token：对 WAITING 追加说明调度流有问题，对 FINISHED / ABORTED / ERROR 追加会污染已结束的序列，都直接抛错。是否结束由 `Request.is_finished(token, eos_token)` 统一判断：命中 EOS 置 `finish_reason="stop"`，达到 `max_tokens` 置 `"length"`，退出原因与状态判断在同一处产生。块容量不足时调度器调 `request.error()` 把请求标成 ERROR 并写 `error_reason`，这是「不可恢复失败」，与用户主动取消的 ABORTED 区分开。
 
 **Scheduler**
-`waiting_queue` / `running_queue` 两个 deque。`schedule()` 不再只放行一个请求：它先记下当前等待队列长度 `n`，然后循环 `n` 次，对队首请求依次判断——已 ABORTED 的直接丢弃；所需块数超过总容量（不可恢复）就出队并标记 ERROR；块不够则 `popleft` 后 `append` 回队尾，让后面的小请求有机会先上；块够就分配并 `start()` 进运行队列。这种「一次调度尽可能填满」的做法是静态批处理的基础。`get_next_requests()` 直接返回运行队列的列表快照用于组批；`finish_request` / `release_request` 先释放块再切状态，避免释放失败时状态已不可回滚。
+`waiting_queue` / `running_queue` 两个 deque，职责收敛为「准入 + 记账」：`admit_request` 处理单个请求——已 ABORTED 直接拒；所需块数超过总容量就标 ERROR 拒；空闲块不够就拒（不分配）；够就 `allocate` + 写 `BlockTable` + `start()` + 进运行队列。`schedule(n)` 在 `admit_request` 之上做批量放行，最多放行 n 个，用一个 `max_times = len(waiting) + 100` 的上限防止「全都分配不到」时死循环。这样把「放行几个」交给上层批策略决定，是连续批处理能实现滚动补位的前提。`finish_request` / `release_request` 先释放块再切状态，避免释放失败时状态已不可回滚。
 
-**Sampler**
-`sample()` 按 `strategy` 分发到四种实现：`greedy` 直接 argmax；`random` 用 `logits / temperature` 后 softmax，再 `multinomial` 采样；`top-k` 先 `topk` 取前 k 个，其余位置置 `-inf` 再走随机采样；`top-p`（核采样）按概率降序累积，把累积概率超过 p 的位置屏蔽，但强制保留最高概率项（`remove_mask[..., 0] = False`，用 `...` 以便同时兼容一维与二维 logits），避免阈值过小时整行被清空。非法策略、`temperature <= 0`、`top_k` 非正整数、`top_p` 越界都会直接抛 `ValueError`。
+**Batching：从静态到连续**
+`Batching` 是一个只有一个方法 `batch_schedule()` 的抽象基类，`Engine` 只依赖这个接口（构造时注入），所以批策略可以随时替换、也可以拿来对照。
+
+`StaticBatching`：只要 `current_batch` 里还有 RUNNING 的请求，就原样返回整批，等全部结束才清空重排。它的吞吐上限就是「最慢的那个请求」，实现简单、行为可预期。
+
+`ContinuousBatching`：每一步都重新对齐批次——先剔除已不在 `running_queue` 的请求（说明已完成或被取消），保住还在跑的；然后按 `batch_size - len(current_batch)` 向 `Scheduler.schedule(n)` 要新请求；再把 `running_queue` 里还没进批的请求补进剩余空位。关键在于「完成一个、立刻补一个」：请求结束腾出的位置在同一 step 就能被等待队列的请求顶上，GPU 不会因为等最慢的那个而空转。`batch_size` 在 `server/api.py` 里设为 16。
 
 **Engine：批输入准备**
-批处理最难的不是「拼 batch」，而是让 padding 不污染结果。`prepare_batch_inputs` 以批内最长 prompt 为基准补齐：`padding_side` 为 `left` 时 pad 在前、mask 是 `[0…0, 1…1]`；否则 pad 在后、mask 是 `[1…1, 0…0]`。`get_last_token_logits` 据此取位置——left padding 下有效 token 都挤在序列末尾，直接取 `logits[:, -1, :]`；right padding 下要按 `attention_mask.sum(-1) - 1` 逐行取。prefill 的 KV 也要按同样规则裁：left padding 取 `[:, :, -valid_len:, :]`，right padding 取 `[:, :, :valid_len, :]`，把 pad 槽位扔掉后再单独存起来。这几处必须共用同一套 padding 约定，否则 logits 和 KV 会错位。
+批处理最难的不是「拼 batch」，而是让 padding 不污染结果。`prepare_batch_inputs` 以批内最长 prompt 为基准补齐：`padding_side` 为 `left` 时 pad 在前、mask 是 `[0…0, 1…1]`；否则 pad 在后、mask 是 `[1…1, 0…0]`。`get_last_token_logits` 据此取位置——left padding 下有效 token 挤在序列末尾，直接取 `logits[:, -1, :]`；right padding 下要按 `attention_mask.sum(-1) - 1` 逐行取。prefill 的 KV 也要按同样规则裁：left padding 取 `[:, :, -valid_len:, :]`，right padding 取 `[:, :, :valid_len, :]`。这几处必须共用同一套 padding 约定，否则 logits 和 KV 会错位。
 
 **Engine：decode 组批**
 decode 阶段每个请求只送一个 token，但历史长度各不相同，所以 mask 要按批内最大长度统一：先把各请求的历史长度（从 `kv_cache[id][0][0].shape[2]` 读出）对齐，短的前面补 0、末尾接一个 1 表示当前 token；`position_ids` 取各自的 `seq_len`，保证不同长度的请求在同一批里位置编码仍然正确。最后要把各请求的 `past_key_values` 拼成一个批内张量送入前向——这一步即 `merge_batch_kv_cache`，目前尚未实现。
 
-**Engine：单请求路径**
-`generate()` 用 `while request.status in ("WAITING", "RUNNING")` 自旋推进，返回 `(文本, finish_reason, prompt_tokens, completion_tokens)` 四元组，恰好够拼一个 OpenAI 响应。
-
 **流式输出与增量解码**
-流式不能每个 token 都整段重新 decode 后发出去，否则会重复且产生大量无效字符。`Detokenizer` 记录已解码的全量文本和已发出的文本，`push(token_id)` 只返回「新解码结果比已发出部分多出来的那一段」，`flush()` 在结束时把尾部残差补齐。这一版还加了不完整字节对保护：解码结果若以替换字符（U+FFFD）结尾，说明当前 token 只给出了多字节字符的前半个字节，此时先不推、也不推进 `emitted_text`，等下一个 token 补齐后再发，避免把乱码推到前端。
+流式不能每个 token 都整段重新 decode 后发出去，否则会重复且产生大量无效字符。`Detokenizer` 记录已解码的全量文本和已发出的文本，`push(token_id)` 只返回「新解码结果比已发出部分多出来的那一段」，`flush()` 在结束时把尾部残差补齐。解码结果若以替换字符（U+FFFD）结尾，说明当前 token 只给出了多字节字符的前半个字节，此时先不推、也不推进 `emitted_text`，等下一个 token 补齐后再发，避免把乱码推到前端。
 
 **OpenAI 兼容服务层**
-`schemas.py` 用 pydantic 定义了请求与响应模型（`ChatCompletionRequest` / `ChatCompletionResponse` / `ChatCompletionChunk` 等），`api.py` 只做协议转换和 SSE 拼装，业务全部委托给 `Engine`。这样 HTTP 层可替换、可单测，引擎本身不依赖 Web 框架。流式响应遵循 OpenAI 的 chunk 顺序：先一个只含 `role` 的 delta，随后若干 `content` delta，最后一个带 `finish_reason` 的空 delta，若开了 `include_usage` 再补一个只带 `usage` 的 chunk。
+`schemas.py` 用 pydantic 定义了请求与响应模型（`ChatCompletionRequest` / `ChatCompletionResponse` / `ChatCompletionChunk` 等），`api.py` 只做协议转换和 SSE 拼装，业务全部委托给 `Engine`。流式响应遵循 OpenAI 的 chunk 顺序：先一个只含 `role` 的 delta，随后若干 `content` delta，最后一个带 `finish_reason` 的空 delta，若开了 `include_usage` 再补一个只带 `usage` 的 chunk。
 
 ## Roadmap
 
-1. 补上 `merge_batch_kv_cache`，让 decode 组批真正跑通
-2. 从静态批处理走向连续批处理：per-step 的 token budget、in-flight 插队、抢占
+1. 补上 `merge_batch_kv_cache`，让 decode 组批真正跑通（当前连续批处理跑不完一整轮）
+2. per-step 的 token budget 与抢占式调度，取代「只按请求数限流」
 3. 自研 `KVCache` 接入 attention，替换 HF 的 `past_key_values`
 4. 采样参数打通到请求边界（HTTP 的 `temperature` / `top_p` 一路传到 `Sampler.sample`）
 5. 块数预估改为按需增量分配，不再按 `max_tokens` 预留最坏情况
-6. Server 层去掉硬编码：模型名、KV 形状都改成从模型配置里读
-7. 对照测试 + Benchmark（吞吐 / TTFT / 显存）
+6. 补齐单测 + 对照测试 + Benchmark（吞吐 / TTFT / 显存）
+7. Server 层去掉硬编码：模型名、KV 形状都改成从模型配置里读
 
 ## 已知事项
 
-- **`Engine.merge_batch_kv_cache` 只有调用、没有定义**（`engine/engine.py:203`，全仓库无实现）：decode 组批在这一步会抛 `AttributeError`。也就是说当前 commit 的批处理只能在 prefill 阶段成立，任何请求走到第二个 step 就会失败。这是当下最该先补的一块。
-- **`request.error` 已被改名**：`Request` 里现在只有 `error_reason` 字段和 `error()` 方法，但 `engine/engine.py:241` 和 `:262` 仍写 `raise RuntimeError(request.error)`，拿到的是方法对象而非错误信息，异常时看不到真实原因。
+- **`Engine.merge_batch_kv_cache` 仍然只有调用、没有定义**（`engine/engine.py:199`，全仓库无实现）：decode 组批在这一步会抛 `AttributeError`。批处理链路目前只能走到 prefill，任何请求进入第二个 step 就会失败。这是当下第一优先级。
+- **`tests/test_engine.py` 已与 `Engine` 脱节**：`Engine` 现在把 `batching` 作为必填 dataclass 字段（位置在 `scheduler` 之后），而脚本仍只传 `model_runner` / `scheduler`，会直接抛 `TypeError: missing required argument 'batching'`。同时它导入的是 `engine.scheduler.scheduler.Scheduler`，说明脚本已被改过一半。
+- **`engine/scheduler/` 缺 `__init__.py`**：包里只有 `scheduler.py` / `batching.py` / `static_batching.py` / `continuous_batching.py` 四个文件。Python 3 会把它当命名空间包，`from .scheduler.scheduler import ...` 目前能跑，但一旦打包（wheel 不收录命名空间包）或做静态检查就会出问题，建议补一个空的 `__init__.py`。
+- **`request.error` 仍是方法不是字段**：`Request` 里有 `error()` 方法与 `error_reason` 字段，但 `engine/engine.py:237` 和 `:258` 仍写 `raise RuntimeError(request.error)`，抛出的是方法对象而非错误文本，异常时看不到真实原因。
 - **传入的 `position_ids` 会被覆盖**：`ModelRunner.forward` 开头无条件重算了一遍 `position_ids`，紧接着的 `if position_ids is None` 成了死代码。`Engine.prepare_decode_position_ids` 算好的结果因此被丢弃——批内长度不一时位置编码会错。
-- **padding 约定变成隐式依赖**：`ModelLoader.load_tokenizer` 不再设置 `padding_side = "left"`，而 Qwen 的 `tokenizer_config.json` 里没有这个字段，实际会回落到 HF 默认的 `right`。引擎里 left / right 两套分支都还在，但只有 right 会被走到；一旦换一个自带 `padding_side="left"` 的 tokenizer，`prepare_input` 与 `prepare_batch_inputs` 的行为就会不一致。
+- **padding 约定是隐式依赖**：`ModelLoader.load_tokenizer` 没有设置 `padding_side`，而 Qwen 的 `tokenizer_config.json` 里没有这个字段，实际会回落到 HF 默认的 `right`。引擎里 left / right 两套分支都还在，但只有 right 会被走到；换一个自带 `padding_side="left"` 的 tokenizer，`prepare_input` 与 `prepare_batch_inputs` 的行为就会不一致。
 - **`temperature` 仍是「通而不达」**：`Engine.step` 把 temperature 传给了 `Sampler.sample`，但 `strategy` 始终取默认的 `"greedy"`，而 greedy 分支根本不看 temperature；`server/api.py` 也没从请求体里往下传。实际永远是 greedy。
-- **静态批处理 ≠ 连续批处理**：一个 step 里只做「一次 prefill 批 + 一次 decode 批」，新请求要等下一次 `schedule()` 才能进入；没有 token budget、没有抢占、也没有「请求完成即刻腾出位置给新请求」的机制。
+- **批处理只按请求数限流**：`ContinuousBatching` 用 `batch_size`（16）控制批大小，没有考虑每条请求的 token 长度差异，长 prompt 混进批里会让显存与延迟陡增，也就是缺少 vLLM 的 token budget 机制。
 - 自研 `KVCache` 仍只做块簿记，真正的 KV 数据还在 HF 的 `past_key_values` 里，显存不受分页管理。
-- 块数按 `ceil((prompt_len + max_tokens) / block_size)` 预留最坏情况，批处理下并发度被严重低估：一个 `max_tokens=512` 的短问答会占掉它可能永远用不完的块。
+- 块数按 `ceil((prompt_len + max_tokens) / block_size)` 预留最坏情况，滚动补位时一个请求会长期占着它可能用不完的块，压制并发。
 - **server 里有硬编码**：响应里的 `model` 字段固定写成 `"Qwen3-0.6B"`，KV 的 `num_layers=28` / `num_kv_heads=8` / `head_dim=64` 与 `num_blocks=128` / `block_size=16` 也是写死的，换模型必须改代码。
 - `ModelRunner` 把整个模型跑在 `device` 上，`attention_mask` 每步都在 CPU / GPU 间搬运，后续可优化。
-- `tests/test_model_runner.py` 是重构前写的，调用的 `runner.load_model()` 已不存在，目前无法运行；`tests/test_engine.py` 里也还多此一举地单独 `new` 了一次 `ModelLoader` 并重复加载权重。
+- `tests/test_model_runner.py` 是重构前写的，调用的 `runner.load_model()` 已不存在，目前无法运行。
 - `benchmarks/`、`examples/` 仍是空文件。
 
 ## License
