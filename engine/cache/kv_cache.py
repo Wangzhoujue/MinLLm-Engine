@@ -55,7 +55,7 @@ class KVCache:
     def read_kvcache(self, layer, block_id, offset):
         if not self.is_legal_parameters(layer,max=self.num_layers-1) or not self.is_legal_parameters(block_id,max=self.num_blocks-1) or not self.is_legal_parameters(offset,max=self.block_size-1):
                     raise ValueError("数据不合法！")
-        if self.cache_valid[layer,block_id,offset].item() is not True:
+        if not self.cache_valid[layer, block_id, offset].item():
              raise ValueError("数据未曾被写入。")
         key=self.key_cache[layer,block_id,offset]
         value=self.value_cache[layer,block_id,offset]

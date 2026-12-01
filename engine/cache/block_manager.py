@@ -27,7 +27,7 @@ class BlockManager:
 
     def free(self,block_ids):
         block_ids=set(block_ids)
-        if not block_ids.issubset(self.used_block): raise ValueError(f"已使用块表中不存在{block_ids}。")
+        if not block_ids.issubset(self.used_block) : raise ValueError(f"已使用块表中不存在{block_ids}。")
         for block_id in block_ids:
             self.used_block.remove(block_id)
             self.free_block.add(block_id)

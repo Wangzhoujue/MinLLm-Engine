@@ -14,6 +14,11 @@ class ModelRunner():
         self.loader=ModelLoader(self.model_path,self.device,self.dtype)
         self.model=self.loader.load_model()
         self.tokenizer=self.loader.load_tokenizer()
+        self.num_attention_heads=self.model.config.num_attention_heads
+        self.num_key_value_heads=self.model.config.num_key_value_heads
+        self.hidden_size=self.model.config.hidden_size
+        self.head_dim=self.model.config.head_dim
+        self.num_hidden_layers=self.model.config.num_hidden_layers
 
 
     def prepare_input(self,prompt):
