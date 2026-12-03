@@ -38,19 +38,39 @@ class PagedKVCache:
         self.block_table.remove_request(request_id)
         self.block_manager.free(block_ids)
 
-    def write_token(self,request_id, token_position, layer, key, value):
-        self.allocate_blocks(request_id,token_position+1)
-        logical_block=token_position//self.kv_cache.block_size
+    def write_tokens(self,request_id, start_position, layer, keys, values):
+        num_tokens=keys.shape[0]+start_position
+        self.allocate_blocks(request_id,num_tokens)
         block_ids=self.block_table.get_blocks(request_id)
-        offset=token_position%self.kv_cache.block_size
-        self.kv_cache.write_kvcache(layer,block_ids[logical_block],offset,key,value)
+        for i,(key,value) in enumerate(zip(keys,values)):
+            start_block=(start_position+i)//self.kv_cache.block_size
+            offset=(start_position+i)%self.kv_cache.block_size
+            self.kv_cache.write_kvcache(layer,block_ids[start_block],offset,key,value)
 
-    def read_token(self,request_id, token_position, layer):
-        logical_block=token_position//self.kv_cache.block_size
+    def read_tokens(self,request_id, layer, num_tokens):
+        if type(num_tokens) is not int or num_tokens < 0:
+            raise ValueError("num_tokens 必须是非负整数")
         block_ids=self.block_table.get_blocks(request_id)
-        offset=token_position%self.kv_cache.block_size
-        if logical_block < len(block_ids):
-            return self.kv_cache.read_kvcache(layer,block_ids[logical_block],offset)
+        if num_tokens > len(block_ids) * self.kv_cache.block_size:
+            raise ValueError("请求分配的 Block 不足以读取指定数量的 Token")
+        keys=[]
+        values=[]
+        for token_position in range(num_tokens):
+            logical_block=token_position//self.kv_cache.block_size
+            offset=token_position%self.kv_cache.block_size
+            key,value=self.kv_cache.read_kvcache(layer,block_ids[logical_block],offset)
+            keys.append(key)
+            values.append(value)
+        if num_tokens == 0:
+            shape = (0, self.kv_cache.num_kv_heads, self.kv_cache.head_dim)
+            return (
+                torch.empty(shape, dtype=self.kv_cache.dtype, device=self.kv_cache.device),
+                torch.empty(shape, dtype=self.kv_cache.dtype, device=self.kv_cache.device)
+            )
+        
+        return torch.stack(keys),torch.stack(values)
+
+
 
     def reset_request(self,request_id):
         block_ids=self.block_table.get_blocks(request_id)
@@ -60,35 +80,5 @@ class PagedKVCache:
     def get_request_blocks(self,request_id):
 
         return self.block_table.get_blocks(request_id)
-
-    def read_request_kv(self,request_id, layer, num_tokens):
-        if type(num_tokens) is not int or num_tokens < 0:
-            raise ValueError("num_tokens 必须是非负整数")
-        block_ids=self.block_table.get_blocks(request_id)
-        if num_tokens > len(block_ids) * self.kv_cache.block_size:
-            raise ValueError("请求分配的 Block 不足以读取指定数量的 Token")
-        keys=[]
-        values=[]
-        for token_position in range(num_tokens):
-            logical_block = token_position // self.kv_cache.block_size
-            offset = token_position % self.kv_cache.block_size
-
-            physical_block = block_ids[logical_block]
-
-            key, value = self.kv_cache.read_kvcache(layer, physical_block, offset)
-
-            keys.append(key)
-            values.append(value)
-
-        if num_tokens == 0:
-            shape = (0, self.kv_cache.num_kv_heads, self.kv_cache.head_dim)
-            return (
-                torch.empty(shape, dtype=self.kv_cache.dtype, device=self.kv_cache.device),
-                torch.empty(shape, dtype=self.kv_cache.dtype, device=self.kv_cache.device)
-            )
-
-        return torch.stack(keys), torch.stack(values)
-        
-
 
         

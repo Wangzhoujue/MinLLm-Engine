@@ -2,7 +2,7 @@
 import torch
 from math import sqrt,ceil
 from dataclasses import dataclass
-from .paged_kv_cache import PagedKVCache
+from ..cache.paged_kv_cache import PagedKVCache
 from ..model.runner import ModelRunner
 
 @dataclass
@@ -66,11 +66,12 @@ class PagedAttention:
         return torch.stack(keys), torch.stack(values)
 
     
-    def compute_attention(self, query, keys, values, query_head_index):
+    def compute_attention(self, query, keys, values, query_head_index,mask=None):
         kv_head = self.get_kv_head_index(query_head_index)
 
         attention_score = query @ keys[:, kv_head, :].T * self.scale
-
+        if mask is not None:
+            attention_score=attention_score.masked_fill(mask==0,float("-inf"))
         attention_weights = torch.softmax(attention_score, dim=-1)
 
         output = attention_weights @ values[:, kv_head, :]
@@ -78,39 +79,43 @@ class PagedAttention:
         return output
 
 
-    def forward(self, query, request_id, layer, history_length=0):
+    def forward(self, query,key,value, request_id, layer, history_length=0):    #[T,num_head,h_dim]
         if query.dim() == 2:
             query = query.unsqueeze(0)
 
         elif query.dim() != 3:
             raise ValueError("query 维度不合法")
 
+        num_tokens=query.shape[0]
+        self.paged_kv_cache.write_tokens(request_id,history_length,layer,key,value)
+        keys, values = self.paged_kv_cache.read_tokens(request_id, layer,num_tokens+history_length)
         outputs = []
-
-        for query_position in range(query.shape[0]):
-
-            kv_length = history_length + query_position + 1
-
-            keys, values = self.read_kv(
-                request_id, layer, kv_length
-            )
-
+        if num_tokens>1:
+            causal_mask = torch.tril(torch.ones(num_tokens,num_tokens+history_length),diagonal=history_length)
+        if num_tokens==1:
+            causal_mask = None
+        for query_position in range(num_tokens):
             head_outputs = []
 
             for query_head_index in range(self.num_attention_heads):
-                output = self.compute_attention(
-                    query[query_position, query_head_index],
-                    keys,
-                    values,
-                    query_head_index
-                )
+                if causal_mask is not None:
+                    output = self.compute_attention(
+                        query[query_position, query_head_index],
+                        keys,
+                        values,
+                        query_head_index,
+                        mask=causal_mask[query_position]
+                    )
+                else:
+                    output = self.compute_attention(
+                        query[query_position, query_head_index],
+                        keys,
+                        values,
+                        query_head_index,
+                        )
 
                 head_outputs.append(output)
-
-            outputs.append(torch.stack(head_outputs))
-
-        outputs = torch.stack(outputs)
-
+        output=torch.stack(head_outputs)
         if outputs.shape[0] == 1:
             return outputs.squeeze(0)
 

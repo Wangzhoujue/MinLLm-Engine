@@ -10,11 +10,13 @@ class ModelLoader():
         self.dtype=dtype
 
 
-    def load_model(self):
+    def load_model(self,attn_implementation=None):
         model=AutoModelForCausalLM.from_pretrained(
         self.model_path,
         dtype=self.dtype,
-        device_map=self.device)
+        device_map=self.device,
+        attn_implementation=attn_implementation,
+        )
             
         print(f"模型加载成功!加载于{next(model.parameters()).device}.")
         model.eval()
