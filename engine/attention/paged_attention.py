@@ -115,7 +115,8 @@ class PagedAttention:
                         )
 
                 head_outputs.append(output)
-        output=torch.stack(head_outputs)
+            outputs.append(torch.stack(head_outputs))
+        outputs=torch.stack(outputs)
         if outputs.shape[0] == 1:
             return outputs.squeeze(0)
 
