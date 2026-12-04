@@ -3,12 +3,11 @@ import torch
 from math import sqrt,ceil
 from dataclasses import dataclass
 from ..cache.paged_kv_cache import PagedKVCache
-from ..model.runner import ModelRunner
 
 @dataclass
 class PagedAttention:
     paged_kv_cache:PagedKVCache
-    model_runner:ModelRunner
+    model_runner:object
     num_attention_heads:int
     num_key_value_heads:int
     head_dim:int
@@ -79,45 +78,92 @@ class PagedAttention:
         return output
 
 
-    def forward(self, query,key,value, request_id, layer, history_length=0):    #[T,num_head,h_dim]
-        if query.dim() == 2:
-            query = query.unsqueeze(0)
+    def forward(self, query,key,value, request_ids, layer,seq_lens,history_lengths=0):    #[T_total,num_head,h_dim]
+        batch_size = len(request_ids)
 
-        elif query.dim() != 3:
-            raise ValueError("query 维度不合法")
+        if batch_size == 0:
+            raise ValueError("Batch 不能为空")
 
-        num_tokens=query.shape[0]
-        self.paged_kv_cache.write_tokens(request_id,history_length,layer,key,value)
-        keys, values = self.paged_kv_cache.read_tokens(request_id, layer,num_tokens+history_length)
+        if len(seq_lens) != batch_size:
+            raise ValueError("request_ids 和 seq_lens 数量不一致")
+
+        if len(history_lengths) != batch_size:
+            raise ValueError("request_ids 和 history_lengths 数量不一致")
+
+        # 2. 检查请求 ID
+        if len(set(request_ids)) != batch_size:
+            raise ValueError("Batch 中存在重复 request_id")
+
+        # 3. 检查序列长度
+        if any(not isinstance(length, int) or length <= 0 for length in seq_lens):
+            raise ValueError("seq_lens 必须是正整数")
+
+        if any(not isinstance(length, int) or length < 0 for length in history_lengths):
+            raise ValueError("history_lengths 必须是非负整数")
+
+        # 4. 检查 Q/K/V 维度
+        if query.dim() != 3 or key.dim() != 3 or value.dim() != 3:
+            raise ValueError("Q/K/V 必须是三维 Tensor")
+
+        if query.shape[0] != key.shape[0] or query.shape[0] != value.shape[0]:
+            raise ValueError("Q/K/V Token 数量不一致")
+
+        if key.shape != value.shape:
+            raise ValueError("K/V 形状不一致")
+
+        # 5. 检查 Token 总数
+        total_tokens = sum(seq_lens)
+
+        if query.shape[0] != total_tokens:
+            raise ValueError(
+                f"Token 数量不匹配: query={query.shape[0]}, seq_lens总和={total_tokens}"
+            )
+
+        # 6. 检查 Attention Head 维度
+        if query.shape[2] != key.shape[2]:
+            raise ValueError("Q/K 的 head_dim 不一致")
+
+        if query.shape[1] % key.shape[1] != 0:
+            raise ValueError("Query Heads 必须是 KV Heads 的整数倍")
+
         outputs = []
-        if num_tokens>1:
-            causal_mask = torch.tril(torch.ones(num_tokens,num_tokens+history_length),diagonal=history_length)
-        if num_tokens==1:
-            causal_mask = None
-        for query_position in range(num_tokens):
-            head_outputs = []
+        offset=0
+        for index,seq_len in enumerate(seq_lens):
 
-            for query_head_index in range(self.num_attention_heads):
-                if causal_mask is not None:
-                    output = self.compute_attention(
-                        query[query_position, query_head_index],
-                        keys,
-                        values,
-                        query_head_index,
-                        mask=causal_mask[query_position]
-                    )
-                else:
-                    output = self.compute_attention(
-                        query[query_position, query_head_index],
-                        keys,
-                        values,
-                        query_head_index,
+            q=query[offset:offset+seq_len]
+            k=key[offset:offset+seq_len]
+            v=value[offset:offset+seq_len]
+
+            num_tokens=seq_len
+            self.paged_kv_cache.write_tokens(request_ids[index],history_lengths[index],layer,k,v)
+            keys, values = self.paged_kv_cache.read_tokens(request_ids[index], layer,num_tokens+history_lengths[index])
+            if num_tokens>1:
+                causal_mask = torch.tril(torch.ones(num_tokens,num_tokens+history_lengths[index]),diagonal=history_lengths[index]).to(self.model_runner.device)
+            if num_tokens==1:
+                causal_mask = None
+            for query_position in range(num_tokens):
+                head_outputs = []
+
+                for query_head_index in range(self.num_attention_heads):
+                    if causal_mask is not None:
+                        output = self.compute_attention(
+                            q[query_position, query_head_index],
+                            keys,
+                            values,
+                            query_head_index,
+                            mask=causal_mask[query_position]
                         )
+                    else:
+                        output = self.compute_attention(
+                            q[query_position, query_head_index],
+                            keys,
+                            values,
+                            query_head_index,
+                            )
 
-                head_outputs.append(output)
-            outputs.append(torch.stack(head_outputs))
+                    head_outputs.append(output)
+                outputs.append(torch.stack(head_outputs))
+            offset+=seq_len
         outputs=torch.stack(outputs)
-        if outputs.shape[0] == 1:
-            return outputs.squeeze(0)
 
         return outputs

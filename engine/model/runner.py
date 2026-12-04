@@ -55,26 +55,36 @@ class ModelRunner():
         raise RuntimeError("分词器尚未加载。")
 
     
-    def forward(self,input_ids,attention_mask,request_ids,history_lengths,position_ids=None,):
+    def forward(self,input_ids,request_ids,seq_lens,history_lengths):
         if self.model is None:
             raise RuntimeError("模型尚未加载。")
 
+        if len(request_ids)!=len(seq_lens):
+            raise ValueError("request_ids 和 seq_lens 数量不一致")
 
-        if position_ids is None:
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 0)
+        if len(request_ids) != len(history_lengths):
+            raise ValueError("request_ids 和 history_lengths 数量不一致")
 
+        if sum(seq_lens) != input_ids.numel():
+            raise ValueError("seq_lens 总长度与 input_ids 不一致")
 
+        position_ids=torch.cat([
+            torch.arange(history_length,
+                         history_length+seq_len,
+                         device=input_ids.device)
+            for seq_len,history_length in zip(history_lengths,seq_lens)
+        ]).unsqueeze(0)
+    
         context_tokens = set_attention_context(
             request_ids,
             history_lengths,
+            seq_lens
         )
 
         try:
             with torch.inference_mode():
                 outputs = self.model(
                     input_ids=input_ids,
-                    attention_mask=attention_mask,
                     position_ids=position_ids,
                     use_cache=False,
                     return_dict=True,
