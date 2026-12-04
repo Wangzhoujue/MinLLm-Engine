@@ -72,7 +72,7 @@ class ModelRunner():
             torch.arange(history_length,
                          history_length+seq_len,
                          device=input_ids.device)
-            for seq_len,history_length in zip(history_lengths,seq_lens)
+            for seq_len,history_length in zip(seq_lens,history_lengths)
         ]).unsqueeze(0)
     
         context_tokens = set_attention_context(
@@ -84,8 +84,8 @@ class ModelRunner():
         try:
             with torch.inference_mode():
                 outputs = self.model(
-                    input_ids=input_ids,
-                    position_ids=position_ids,
+                    input_ids=input_ids.to(self.device),
+                    position_ids=position_ids.to(self.device),
                     use_cache=False,
                     return_dict=True,
                 )

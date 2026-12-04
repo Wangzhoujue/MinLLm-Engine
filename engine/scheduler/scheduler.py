@@ -3,14 +3,12 @@ from math import ceil
 from collections import deque
 from dataclasses import dataclass, field
 from ..request import Request
-from ..cache import BlockManager, BlockTable, KVCache
+from ..cache import PagedKVCache
 
 
 @dataclass
 class Scheduler:
-    kv_cache:KVCache
-    block_table:BlockTable
-    block_manager:BlockManager
+    paged_kv_cache:PagedKVCache
     waiting_queue:deque[Request]=field(default_factory=deque)
     running_queue:deque[Request]=field(default_factory=deque)
 
@@ -24,26 +22,19 @@ class Scheduler:
             raise ValueError(f"请求{request.request_id}已存在于running队列。")
         self.waiting_queue.append(request)
 
-    def calculate_num_blocks(self, request):
-            return ceil((request.prompt_token_ids.shape[-1]+request.max_tokens)/self.kv_cache.block_size)
+
 
     def admit_request(self, request):
         if request.status == "ABORTED":
             return False
-
-        need=self.calculate_num_blocks(request)
-        if need > self.block_manager.num_block:
+        if self.paged_kv_cache.is_over_size(request):
             request.error()
             request.error_reason = "所需 KV Cache Block 数量超过总容量。"
-            return False
-
-        if need> len(self.block_manager.free_block):
-            return False
-                   
+            return False      
+        request_id=request.request_id   
+        num_tokens=request.prompt_token_ids.numel()+len(request.output_token_ids)     
         try:
-            block_ids=self.block_manager.allocate(need)
-            for block_id in block_ids:
-                self.block_table.add_block(request.request_id,block_id)
+            self.paged_kv_cache.allocate_blocks(request_id,num_tokens)
             request.start()
         except MemoryError:
             return  False
@@ -71,35 +62,28 @@ class Scheduler:
                 admitted_count+=1
             times+=1
         
-            
-           
-
-    def get_next_request(self):
-        request=self.running_queue.popleft()
-        self.running_queue.append(request)
-        return request
 
     def get_next_requests(self):
         return list(self.running_queue)
 
     def _release_running_request(self, request):
-        block_ids=self.block_table.get_blocks(request.request_id)
-        for block_id in block_ids:
-            self.kv_cache.reset_block(block_id)
-        self.block_manager.free(block_ids)
-        self.block_table.remove_request(request.request_id)
         self.running_queue.remove(request)
+        self.paged_kv_cache.free_request(request.request_id)
 
     def release_request(self, request):
-        if request.status=="WAITING" and any(req.request_id==request.request_id  for req in self.waiting_queue):
-            self.waiting_queue.remove(next(req for req in self.waiting_queue if req.request_id == request.request_id))
-        elif request.status=="RUNNING" and any(req.request_id==request.request_id  for req in self.running_queue):
-            self._release_running_request(request)
-        elif request.status=="ABORTED":
-            if any(req.request_id==request.request_id  for req in self.waiting_queue):
-                self.waiting_queue.remove(request)
-            if any(req.request_id==request.request_id  for req in self.running_queue):
-                self._release_running_request(request)
+        rid = request.request_id
+        in_waiting = any(req.request_id == rid for req in self.waiting_queue)
+        in_running = any(req.request_id == rid for req in self.running_queue)
+
+        if in_waiting:
+            self.waiting_queue = type(self.waiting_queue)(
+                r for r in self.waiting_queue if r.request_id != rid)
+            return
+
+        if in_running:
+            idx = next(i for i, r in enumerate(self.running_queue) if r.request_id == rid)
+            self.running_queue.remove(self.running_queue[idx])
+            self.paged_kv_cache.free_request(rid)
 
     def finish_request(self,request):
         if request.status == "RUNNING"and any(req.request_id==request.request_id  for req in self.running_queue):
@@ -108,8 +92,9 @@ class Scheduler:
         else: raise ValueError("请求状态不合法。") 
 
     def abort_request(self,request):
-        if any(req.request_id==request.request_id  for req in self.running_queue) :
+        if any(req.request_id==request.request_id  for req in self.running_queue):
             request.abort()
+            self.release_request(request)
         if any(req.request_id==request.request_id  for req in self.waiting_queue):
             request.abort()
             self.release_request(request)

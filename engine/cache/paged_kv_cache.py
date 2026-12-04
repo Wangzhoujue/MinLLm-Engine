@@ -71,7 +71,6 @@ class PagedKVCache:
         return torch.stack(keys),torch.stack(values)
 
 
-
     def reset_request(self,request_id):
         block_ids=self.block_table.get_blocks(request_id)
         for block_id in block_ids:
@@ -80,5 +79,9 @@ class PagedKVCache:
     def get_request_blocks(self,request_id):
 
         return self.block_table.get_blocks(request_id)
+
+    def is_over_size(self,request):
+        return ceil((request.prompt_token_ids.shape[-1]+request.max_tokens)/self.kv_cache.block_size)>self.block_manager.num_block
+
 
         

@@ -32,12 +32,25 @@ def create_minillm_attention_backend(paged_attention: PagedAttention,):
                 "必须提供 request_ids 、 history_lengths和seq_lens"
             )
 
-        if len(history_lengths) != batch_size:
-            raise ValueError("history_lengths 数量与 Batch Size 不一致")
+        if len(seq_lens) != len(request_ids):
+            raise ValueError("seq_lens 与 request_ids 数量不一致")
 
-        if len(set(request_ids)) != batch_size:
+        if len(history_lengths) != len(seq_lens):
+            raise ValueError("history_lengths 与 seq_lens 数量不一致")
+
+        if len(set(request_ids)) != len(request_ids):
             raise ValueError("同一个 Batch 中不能出现重复 request_id")
 
+        if batch_size != 1:
+            raise ValueError(
+                f"flatten 后 batch_size 必须为 1，实际为 {batch_size}"
+                "（多个请求应拼成一条长序列，用 seq_lens 切分）"
+            )
+
+        if seq_len != sum(seq_lens):
+            raise ValueError(
+                f"flatten 后 token 数不一致: query={seq_len}, sum(seq_lens)={sum(seq_lens)}"
+            )
         layer_idx = module.layer_idx
 
         outputs = []
