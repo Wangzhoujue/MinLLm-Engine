@@ -37,7 +37,9 @@ class Scheduler:
             self.paged_kv_cache.allocate_blocks(request_id,num_tokens)
             request.start()
         except MemoryError:
-            return  False
+            request.error()
+            request.error_reason = "空闲 KV Cache Block 不足。"
+            return False        
         self.running_queue.append(request)
         return True
 
@@ -66,10 +68,6 @@ class Scheduler:
     def get_next_requests(self):
         return list(self.running_queue)
 
-    def _release_running_request(self, request):
-        self.running_queue.remove(request)
-        self.paged_kv_cache.free_request(request.request_id)
-
     def release_request(self, request):
         rid = request.request_id
         in_waiting = any(req.request_id == rid for req in self.waiting_queue)
@@ -95,9 +93,11 @@ class Scheduler:
         if any(req.request_id==request.request_id  for req in self.running_queue):
             request.abort()
             self.release_request(request)
-        if any(req.request_id==request.request_id  for req in self.waiting_queue):
+        elif any(req.request_id==request.request_id  for req in self.waiting_queue):
             request.abort()
             self.release_request(request)
+        else:
+            request.abort()
 
 
 

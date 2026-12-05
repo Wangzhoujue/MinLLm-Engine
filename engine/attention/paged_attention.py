@@ -7,22 +7,15 @@ from ..cache.paged_kv_cache import PagedKVCache
 @dataclass
 class PagedAttention:
     paged_kv_cache:PagedKVCache
-    model_runner:object
     num_attention_heads:int
     num_key_value_heads:int
     head_dim:int
     scale:float
     groups:int
-    attention_type:str
+    attention_type:str=None
 
 
     def __post_init__(self):
-        self.num_attention_heads=self.model_runner.num_attention_heads
-        self.num_key_value_heads=self.model_runner.num_key_value_heads
-        self.head_dim=self.model_runner.head_dim
-        self.scale=1/sqrt(self.head_dim)
-        self.groups=self.num_attention_heads//self.num_key_value_heads
-
         if self.groups==1:
             self.attention_type="MHA"
         elif self.num_key_value_heads==1:
@@ -37,32 +30,6 @@ class PagedAttention:
 
     def get_block_table(self,request_id):
         return self.paged_kv_cache.get_request_blocks(request_id)
-
-
-    def read_kv(self, request_id, layer, kv_length):
-        block_ids = self.get_block_table(request_id)
-        block_size = self.paged_kv_cache.kv_cache.block_size
-
-        if kv_length > len(block_ids) * block_size:
-            raise ValueError("请求分配的 Block 不足以读取指定数量的 Token")
-
-        keys = []
-        values = []
-
-        for token_position in range(kv_length):
-            logical_block = token_position // block_size
-            offset = token_position % block_size
-
-            physical_block = block_ids[logical_block]
-
-            key, value = self.paged_kv_cache.kv_cache.read_kvcache(
-                layer, physical_block, offset
-            )
-
-            keys.append(key)
-            values.append(value)
-
-        return torch.stack(keys), torch.stack(values)
 
     
     def compute_attention(self, query, keys, values, query_head_index,mask=None):
@@ -138,7 +105,7 @@ class PagedAttention:
             self.paged_kv_cache.write_tokens(request_ids[index],history_lengths[index],layer,k,v)
             keys, values = self.paged_kv_cache.read_tokens(request_ids[index], layer,num_tokens+history_lengths[index])
             if num_tokens>1:
-                causal_mask = torch.tril(torch.ones(num_tokens,num_tokens+history_lengths[index]),diagonal=history_lengths[index]).to(self.model_runner.device)
+                causal_mask = torch.tril(torch.ones(num_tokens,num_tokens+history_lengths[index]),diagonal=history_lengths[index]).to(self.paged_kv_cache.kv_cache.device)
             if num_tokens==1:
                 causal_mask = None
             for query_position in range(num_tokens):

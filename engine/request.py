@@ -21,9 +21,11 @@ class Request:
         return len(self.output_token_ids)
     
     
-    def is_finished(self,token,eos_token):
-        if token==eos_token:
-            self.finish_reason="stop"
+    def is_finished(self,token,eos_tokens):
+        if isinstance(eos_tokens, int):
+                eos_tokens = [eos_tokens]
+        if token in eos_tokens:
+            self.finish_reason = "stop"
             return True
         elif self.generated_tokens>=self.max_tokens:
             self.finish_reason="length"

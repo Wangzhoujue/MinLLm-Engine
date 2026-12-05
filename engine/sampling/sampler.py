@@ -5,21 +5,27 @@ from dataclasses import dataclass
 @dataclass
 class Sampler:
 
-    def sample(self,logits,strategy="greedy",temperature=1.0, top_k=None, top_p=None):
-        if strategy not in ["greedy","random","top_k","top_p"]:
+    def sample(self, logits, strategy="greedy", temperature=1.0, top_k=None, top_p=None):
+        if strategy not in ["greedy", "random", "top_k", "top_p"]:
             raise ValueError("该采样策略不存在。")
-        if temperature<=0:raise ValueError("temperature必须大于0。")
-        if strategy=="greedy":
+        if temperature < 0:
+            raise ValueError("temperature 不能为负。")
+
+        if strategy == "greedy":
             return self.greedy_sample(logits)
-        elif strategy=="random":
-            return self.random_sample(logits,temperature)
-        elif strategy=="top_k":
-            if top_k is not None and (type(top_k) != int or top_k <=0) :raise ValueError("top_k必须为正整数。")
-            return self.top_k_sample(logits,temperature,top_k)
-        elif strategy=="top_p":
-            if top_p is not None and (top_p<=0 or top_p>1):raise ValueError("top_p必须满足 0 < top_p <= 1)。")
-            return self.top_p_sample(logits,temperature,top_p)
-                
+        if temperature == 0:
+            return self.greedy_sample(logits)
+
+        if strategy == "random":
+            return self.random_sample(logits, temperature)
+        if strategy == "top_k":
+            if not isinstance(top_k, int) or top_k <= 0:
+                raise ValueError("top_k 必须为正整数。")
+            return self.top_k_sample(logits, temperature, top_k)
+        if strategy == "top_p":
+            if top_p is None or not (0 < top_p <= 1):
+                raise ValueError("top_p 必须满足 0 < top_p <= 1。")
+            return self.top_p_sample(logits, temperature, top_p)                
         
         
     

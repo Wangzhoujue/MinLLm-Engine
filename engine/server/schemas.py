@@ -16,7 +16,7 @@ class ChatCompletionRequest(BaseModel):
     model:str
     messages:list[ChatMessage]
     max_tokens: int = Field(default=128, gt=0)
-    temperature:float=Field(default=1.0, gt=0)
+    temperature:float=Field(default=1.0, ge=0)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
 
@@ -46,6 +46,7 @@ class ChatCompletionResponse(BaseModel):
     model:str
     choices:list[ChatCompletionChoice]
     usage:UsageInfo
+    request_id:Optional[int]=None
 
 class ChatCompletionChunkChoice(BaseModel):
     index: int

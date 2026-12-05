@@ -1,5 +1,5 @@
 import torch
-from transformers import AutoModelForCausalLM,AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 
 
@@ -9,7 +9,9 @@ class ModelLoader():
         self.device=device
         self.dtype=dtype
 
-
+    def load_config(self):
+        return AutoConfig.from_pretrained(self.model_path)
+    
     def load_model(self,attn_implementation=None):
         model=AutoModelForCausalLM.from_pretrained(
         self.model_path,
