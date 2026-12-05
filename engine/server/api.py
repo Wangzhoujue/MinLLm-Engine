@@ -18,7 +18,7 @@ from engine.cache.block_manager import BlockManager
 from engine.cache.block_table import BlockTable
 from .schemas import ChatCompletionRequest,ChatCompletionMessage,ChatCompletionChoice,UsageInfo,ChatCompletionResponse,ChatCompletionDelta,ChatCompletionChunkChoice,ChatCompletionChunk
 
-def create_app(model_path, device, dtype, num_blocks=128, block_size=16):
+def create_app(model_path, device, dtype, num_blocks=128, block_size=16,strategy="greedy"):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
 
@@ -168,7 +168,7 @@ def create_app(model_path, device, dtype, num_blocks=128, block_size=16):
         return {"request_id": request_id, "cancelled": bool(cancelled)}
 
     async def stream_response(engine, request_obj, http_request, response_id, created,
-                             model_name, temperature=1.0, strategy="greedy",
+                             model_name, temperature=1.0, strategy=strategy,
                              include_usage=False):
         prompt_tokens = int(request_obj.prompt_token_ids.numel())
         completion_tokens = 0
